@@ -1,349 +1,215 @@
+// ============================================================
+//  RFID CHECK-IN SYSTEM — Arduino side
+//  Sends each scan log entry to NodeMCU over Hardware Serial
+//
+//  NOTE: Hardware Serial (pins 0/1) is shared with USB.
+//  Disconnect NodeMCU TX/RX wires before uploading this sketch.
+//  Serial Monitor will not work while NodeMCU is connected.
+//
+//  RC522 Wiring:
+//    VCC  → 3.3V  (never 5V!)
+//    GND  → GND
+//    SDA  → Pin 10
+//    SCK  → Pin 13
+//    MOSI → Pin 11
+//    MISO → Pin 12
+//    RST  → Pin 9
+//
+//  DS1302 Wiring:
+//    VCC  → 5V
+//    GND  → GND
+//    CLK  → Pin 7
+//    DAT  → Pin 6
+//    RST  → Pin 8
+//
+//  NodeMCU Wiring:
+//    Arduino TX (Pin 1) → 1kΩ → node → NodeMCU RX (D7)
+//                                node → 2kΩ → GND   (voltage divider)
+//    Arduino GND        → NodeMCU GND  (shared ground)
+//
+//  LEDs:
+//    Pin 3 — waiting  (always ON when idle)
+//    Pin 5 — scanning (flashes on scan)
+// ============================================================
+
 #include <SPI.h>
 #include <MFRC522.h>
+#include <ThreeWire.h>
+#include <RtcDS1302.h>
 
-// Pin definitions for Arduino Uno
-#define RST_PIN 9          // Reset pin
-#define SS_PIN 10          // Slave Select pin
+// ── Pin Definitions ──────────────────────────────────────────
+#define RST_PIN        9
+#define SS_PIN         10
 
-MFRC522 mfrc522(SS_PIN, RST_PIN);  // Create MFRC522 instance
-MFRC522::MIFARE_Key key;
+#define RTC_CLK        7
+#define RTC_DAT        6
+#define RTC_RST        8
 
-// Data storage for writing/reading - MUST be at least 18 bytes for MIFARE_Read
-byte dataBlock[18];
-byte blockAddr = 4;     // Data block to read/write
-char inputBuffer[20];
-int inputIndex = 0;
+#define LED_WAITING    3
+#define LED_SCANNING   5
 
+// ── Timing Constants ─────────────────────────────────────────
+#define COOLDOWN_MS    2000
+#define FLASH_ON_MS    120
+#define FLASH_OFF_MS   80
+#define FLASH_COUNT    3
+
+// ── RFID Data ────────────────────────────────────────────────
+#define DATA_BLOCK     4
+#define BUFFER_SIZE    18
+#define UID_MAX_BYTES  10
+
+// ── Log Settings ─────────────────────────────────────────────
+#define LOG_MAX        20
+
+// ── Serial Protocol ──────────────────────────────────────────
+// Each entry is sent as a single line terminated with '\n'.
+// Format: [YYYY-MM-DD HH:MM:SS] cardtext\n
+#define SERIAL_BAUD    9600
+
+// ── Objects ──────────────────────────────────────────────────
+MFRC522 rfid(SS_PIN, RST_PIN);
+MFRC522::MIFARE_Key defaultKey;
+
+ThreeWire rtcWire(RTC_DAT, RTC_CLK, RTC_RST);
+RtcDS1302<ThreeWire> rtc(rtcWire);
+
+// ── State ────────────────────────────────────────────────────
+byte     lastUID[UID_MAX_BYTES];
+byte     lastUIDSize = 0;
+uint32_t lastScanTime = 0;
+
+// ── Log Storage ──────────────────────────────────────────────
+String scanLog[LOG_MAX];
+byte   logCount = 0;
+byte   logHead  = 0;
+
+
+// ============================================================
+//  SETUP
+// ============================================================
 void setup() {
-  Serial.begin(9600);
-  while (!Serial);
-  
-  SPI.begin();           // Init SPI bus
-  mfrc522.PCD_Init();    // Init MFRC522 card
-  
-  // Prepare the key for authentication
-  // Using default key FFFFFFFFFFFF
-  for (byte i = 0; i < 6; i++) {
-    key.keyByte[i] = 0xFF;
-  }
-  
-  Serial.println(F("\n\nRFID RC522 Card Reader/Writer"));
-  Serial.println(F("=============================="));
-  Serial.println(F("1. Read card UID"));
-  Serial.println(F("2. Write text to card"));
-  Serial.println(F("3. Read data from card"));
-  Serial.println(F("4. Format card"));
-  Serial.println(F("==============================\n"));
-  
-  printMenu();
+  Serial.begin(SERIAL_BAUD);
+
+  rtc.Begin();
+  if (rtc.GetIsWriteProtected()) rtc.SetIsWriteProtected(false);
+  if (!rtc.GetIsRunning())       rtc.SetIsRunning(true);
+  rtc.SetDateTime(RtcDateTime(__DATE__, __TIME__));
+
+  SPI.begin();
+  rfid.PCD_Init();
+  for (byte i = 0; i < 6; i++) defaultKey.keyByte[i] = 0xFF;
+
+  pinMode(LED_WAITING,  OUTPUT);
+  pinMode(LED_SCANNING, OUTPUT);
+  digitalWrite(LED_WAITING,  HIGH);
+  digitalWrite(LED_SCANNING, LOW);
 }
 
+
+// ============================================================
+//  LOOP
+// ============================================================
 void loop() {
-  // Check for serial input
-  if (Serial.available()) {
-    char command = Serial.read();
-    
-    switch (command) {
-      case '1':
-        readCardUID();
-        break;
-      case '2':
-        writeToCard();
-        break;
-      case '3':
-        readFromCard();
-        break;
-      case '4':
-        formatCard();
-        break;
-      case '\n':
-      case '\r':
-        break;  // Ignore newline/carriage return
-      default:
-        Serial.println(F("Invalid command!"));
-        printMenu();
-    }
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial())   return;
+
+  if (isDuplicate(rfid.uid.uidByte, rfid.uid.size)) {
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    return;
   }
-  
-  // Always check for new cards
-  if (!mfrc522.PICC_IsNewCardPresent())
-    return;
-  
-  if (!mfrc522.PICC_ReadCardSerial())
-    return;
+
+  saveUID(rfid.uid.uidByte, rfid.uid.size);
+  lastScanTime = millis();
+
+  digitalWrite(LED_WAITING, LOW);
+  flashLED(LED_SCANNING, FLASH_COUNT);
+  digitalWrite(LED_WAITING, HIGH);
+
+  char cardText[17] = {0};
+  bool readOK = readBlock(DATA_BLOCK, cardText);
+
+  RtcDateTime now = rtc.GetDateTime();
+
+  if (readOK) {
+    String entry = buildEntry(now, cardText);
+    storeEntry(entry);
+    Serial.println(entry);
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
 }
 
-void printMenu() {
-  Serial.println(F("Select operation:"));
-  Serial.println(F("1. Read card UID"));
-  Serial.println(F("2. Write text to card"));
-  Serial.println(F("3. Read data from card"));
-  Serial.println(F("4. Format card"));
+
+// ============================================================
+//  ENTRY HELPERS
+// ============================================================
+
+String buildTimestamp(const RtcDateTime& dt) {
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
+    dt.Year(), dt.Month(),  dt.Day(),
+    dt.Hour(), dt.Minute(), dt.Second());
+  return String(buf);
 }
 
-void readCardUID() {
-  Serial.println(F("\n=== Read Card UID ==="));
-  Serial.println(F("Waiting for card..."));
-  
-  // Wait for card
-  uint32_t startTime = millis();
-  while (!mfrc522.PICC_IsNewCardPresent()) {
-    if (millis() - startTime > 10000) {
-      Serial.println(F("Timeout - no card detected"));
-      printMenu();
-      return;
-    }
-    delay(100);
-  }
-  
-  if (!mfrc522.PICC_ReadCardSerial()) {
-    Serial.println(F("Failed to read card!"));
-    printMenu();
-    return;
-  }
-  
-  // Print card type
-  Serial.print(F("Card Type: "));
-  MFRC522::PICC_Type piccType = mfrc522.PICC_GetType(mfrc522.uid.sak);
-  Serial.println(mfrc522.PICC_GetTypeName(piccType));
-  
-  // Print UID
-  Serial.print(F("Card UID: "));
-  for (byte i = 0; i < mfrc522.uid.size; i++) {
-    if (mfrc522.uid.uidByte[i] < 0x10)
-      Serial.print(F("0"));
-    Serial.print(mfrc522.uid.uidByte[i], HEX);
-  }
-  Serial.println();
-  
-  // Print card details
-  Serial.print(F("UID size: "));
-  Serial.println(mfrc522.uid.size);
-  
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-  printMenu();
+String buildEntry(const RtcDateTime& dt, const char* text) {
+  return "[" + buildTimestamp(dt) + "] " + String(text);
 }
 
-void writeToCard() {
-  Serial.println(F("\n=== Write Text to Card ==="));
-  Serial.println(F("Waiting for card..."));
-  
-  // Wait for card
-  uint32_t startTime = millis();
-  while (!mfrc522.PICC_IsNewCardPresent()) {
-    if (millis() - startTime > 10000) {
-      Serial.println(F("Timeout - no card detected"));
-      printMenu();
-      return;
-    }
-    delay(100);
-  }
-  
-  if (!mfrc522.PICC_ReadCardSerial()) {
-    Serial.println(F("Failed to read card!"));
-    printMenu();
-    return;
-  }
-  
-  Serial.println(F("Card detected!"));
-  Serial.print(F("Card UID: "));
-  printHex(mfrc522.uid.uidByte, mfrc522.uid.size);
-  
-  // Authenticate using key A
-  Serial.println(F("Authenticating..."));
-  MFRC522::StatusCode status = (MFRC522::StatusCode)mfrc522.PCD_Authenticate(
-    MFRC522::PICC_CMD_MF_AUTH_KEY_A, blockAddr, &key, &(mfrc522.uid));
-  
-  if (status != MFRC522::STATUS_OK) {
-    Serial.print(F("PCD_Authenticate() failed: "));
-    Serial.println(mfrc522.GetStatusCodeName(status));
-    mfrc522.PICC_HaltA();
-    mfrc522.PCD_StopCrypto1();
-    printMenu();
-    return;
-  }
-  
-  // Get text input from user
-  Serial.println(F("Enter text to write (max 16 characters):"));
-  memset(dataBlock, 0, sizeof(dataBlock));
-  
-  inputIndex = 0;
-  uint32_t inputTimeout = millis();
-  while (millis() - inputTimeout < 5000) {
-    if (Serial.available()) {
-      char c = Serial.read();
-      if (c == '\n' || c == '\r')
-        break;
-      if (inputIndex < 16) {
-        dataBlock[inputIndex++] = c;
-        Serial.write(c);
-      }
-    }
-  }
-  Serial.println();
-  
-  Serial.print(F("Writing: "));
-  for (int i = 0; i < 16; i++) {
-    if (dataBlock[i] >= 32 && dataBlock[i] <= 126)
-      Serial.write(dataBlock[i]);
-    else
-      Serial.print(F("."));
-  }
-  Serial.println();
-  
-  // Write data to the block - need exactly 16 bytes
-  status = (MFRC522::StatusCode)mfrc522.MIFARE_Write(blockAddr, dataBlock, 16);
-  
-  if (status != MFRC522::STATUS_OK) {
-    Serial.print(F("MIFARE_Write() failed: "));
-    Serial.println(mfrc522.GetStatusCodeName(status));
-  } else {
-    Serial.println(F("Write successful!"));
-  }
-  
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-  printMenu();
+void storeEntry(const String& entry) {
+  scanLog[logHead] = entry;
+  logHead = (logHead + 1) % LOG_MAX;
+  if (logCount < LOG_MAX) logCount++;
 }
 
-void readFromCard() {
-  Serial.println(F("\n=== Read Data from Card ==="));
-  Serial.println(F("Waiting for card..."));
-  
-  // Wait for card
-  uint32_t startTime = millis();
-  while (!mfrc522.PICC_IsNewCardPresent()) {
-    if (millis() - startTime > 10000) {
-      Serial.println(F("Timeout - no card detected"));
-      printMenu();
-      return;
-    }
-    delay(100);
+
+// ============================================================
+//  RFID HELPERS
+// ============================================================
+
+bool readBlock(byte blockAddr, char* text) {
+  byte buffer[BUFFER_SIZE];
+  byte bufferSize = BUFFER_SIZE;
+
+  MFRC522::StatusCode status = rfid.PCD_Authenticate(
+    MFRC522::PICC_CMD_MF_AUTH_KEY_A,
+    blockAddr, &defaultKey, &(rfid.uid));
+
+  if (status != MFRC522::STATUS_OK) return false;
+
+  status = rfid.MIFARE_Read(blockAddr, buffer, &bufferSize);
+  if (status != MFRC522::STATUS_OK) return false;
+
+  for (byte i = 0; i < 16; i++) {
+    char c = (char)buffer[i];
+    text[i] = isPrintable(c) ? c : '.';
   }
-  
-  if (!mfrc522.PICC_ReadCardSerial()) {
-    Serial.println(F("Failed to read card!"));
-    printMenu();
-    return;
-  }
-  
-  Serial.println(F("Card detected!"));
-  Serial.print(F("Card UID: "));
-  printHex(mfrc522.uid.uidByte, mfrc522.uid.size);
-  
-  // Authenticate
-  Serial.println(F("Authenticating..."));
-  MFRC522::StatusCode status = (MFRC522::StatusCode)mfrc522.PCD_Authenticate(
-    MFRC522::PICC_CMD_MF_AUTH_KEY_A, blockAddr, &key, &(mfrc522.uid));
-  
-  if (status != MFRC522::STATUS_OK) {
-    Serial.print(F("PCD_Authenticate() failed: "));
-    Serial.println(mfrc522.GetStatusCodeName(status));
-    mfrc522.PICC_HaltA();
-    mfrc522.PCD_StopCrypto1();
-    printMenu();
-    return;
-  }
-  
-  // Read block - buffer MUST be at least 18 bytes
-  memset(dataBlock, 0, sizeof(dataBlock));
-  byte bufferSize = 18;
-  status = (MFRC522::StatusCode)mfrc522.MIFARE_Read(blockAddr, dataBlock, &bufferSize);
-  
-  if (status != MFRC522::STATUS_OK) {
-    Serial.print(F("MIFARE_Read() failed: "));
-    Serial.println(mfrc522.GetStatusCodeName(status));
-  } else {
-    Serial.println(F("Data read successfully!"));
-    Serial.print(F("Raw data: "));
-    printHex(dataBlock, 16);
-    
-    Serial.print(F("Text: "));
-    for (int i = 0; i < 16; i++) {
-      if (dataBlock[i] >= 32 && dataBlock[i] <= 126) {  // Printable ASCII
-        Serial.write(dataBlock[i]);
-      } else {
-        Serial.print(F("."));
-      }
-    }
-    Serial.println();
-  }
-  
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-  printMenu();
+  text[16] = '\0';
+  return true;
 }
 
-void formatCard() {
-  Serial.println(F("\n=== Format Card ==="));
-  Serial.println(F("WARNING: This will erase the card!"));
-  Serial.println(F("Send 'Y' to confirm: "));
-  
-  uint32_t confirmTimeout = millis();
-  char confirm = 0;
-  while (millis() - confirmTimeout < 5000) {
-    if (Serial.available()) {
-      confirm = Serial.read();
-      break;
-    }
+void flashLED(byte led, byte count) {
+  for (byte i = 0; i < count; i++) {
+    digitalWrite(led, HIGH); delay(FLASH_ON_MS);
+    digitalWrite(led, LOW);  delay(FLASH_OFF_MS);
   }
-  
-  if (confirm != 'Y' && confirm != 'y') {
-    Serial.println(F("Format cancelled."));
-    printMenu();
-    return;
-  }
-  
-  Serial.println(F("Waiting for card..."));
-  
-  // Wait for card
-  uint32_t startTime = millis();
-  while (!mfrc522.PICC_IsNewCardPresent()) {
-    if (millis() - startTime > 10000) {
-      Serial.println(F("Timeout - no card detected"));
-      printMenu();
-      return;
-    }
-    delay(100);
-  }
-  
-  if (!mfrc522.PICC_ReadCardSerial()) {
-    Serial.println(F("Failed to read card!"));
-    printMenu();
-    return;
-  }
-  
-  // Clear multiple data blocks
-  memset(dataBlock, 0, sizeof(dataBlock));
-  
-  for (byte block = 1; block < 64; block++) {
-    // Skip trailer blocks
-    if (block % 4 == 3)
-      continue;
-    
-    MFRC522::StatusCode status = (MFRC522::StatusCode)mfrc522.PCD_Authenticate(
-      MFRC522::PICC_CMD_MF_AUTH_KEY_A, block, &key, &(mfrc522.uid));
-    
-    if (status == MFRC522::STATUS_OK) {
-      mfrc522.MIFARE_Write(block, dataBlock, 16);
-      Serial.print(F("."));
-    }
-  }
-  
-  Serial.println();
-  Serial.println(F("Format complete!"));
-  
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-  printMenu();
 }
 
-void printHex(byte *buffer, byte bufferSize) {
-  for (byte i = 0; i < bufferSize; i++) {
-    if (buffer[i] < 0x10)
-      Serial.print(F("0"));
-    Serial.print(buffer[i], HEX);
+bool isDuplicate(const byte* uid, byte uidSize) {
+  if (uidSize != lastUIDSize) return false;
+  if ((millis() - lastScanTime) > COOLDOWN_MS) return false;
+  for (byte i = 0; i < uidSize; i++) {
+    if (uid[i] != lastUID[i]) return false;
   }
-  Serial.println();
+  return true;
+}
+
+void saveUID(const byte* uid, byte uidSize) {
+  lastUIDSize = uidSize;
+  for (byte i = 0; i < uidSize && i < UID_MAX_BYTES; i++) {
+    lastUID[i] = uid[i];
+  }
 }
